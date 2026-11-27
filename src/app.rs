@@ -641,6 +641,9 @@ impl NotepadApp {
         if shortcut(ctx, Modifiers::CTRL, Key::Num0) {
             self.settings.font_size = 14.0;
         }
+        if shortcut(ctx, Modifiers::ALT, Key::Z) {
+            self.settings.word_wrap = !self.settings.word_wrap;
+        }
 
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F3)) {
             self.do_find(true);
@@ -836,6 +839,7 @@ impl NotepadApp {
 
     fn view_menu(&mut self, ui: &mut egui::Ui) {
         ui.checkbox(&mut self.settings.show_line_numbers, "显示行号");
+        ui.checkbox(&mut self.settings.word_wrap, "自动折行\tAlt+Z");
         ui.checkbox(&mut self.settings.show_toolbar, "显示工具栏");
         ui.checkbox(&mut self.settings.restore_session, "启动时恢复上次标签");
         ui.separator();
@@ -1129,6 +1133,7 @@ impl NotepadApp {
                 self.settings.dark,
                 self.settings.font_size,
                 self.settings.show_line_numbers,
+                self.settings.word_wrap,
                 &mut self.pending_select,
                 reveal,
             );
@@ -1227,6 +1232,7 @@ impl NotepadApp {
             ("Ctrl+A", "全选"),
             ("Ctrl+Z / Ctrl+Y", "撤销 / 重做"),
             ("F5", "插入日期时间"),
+            ("Alt+Z", "自动折行"),
             ("F11", "全屏"),
             ("Ctrl+滚轮", "缩放字号"),
             ("Esc", "关闭查找栏 / 对话框"),

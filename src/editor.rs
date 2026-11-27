@@ -1,9 +1,19 @@
 //! 编辑区渲染：行号槽 + 语法高亮文本框 + 当前行指示。
 //!
 //! 布局说明（为什么这样写）：
-//!   行号槽和文本框都放在 `horizontal_top` 里，两者顶部对齐；行号用
-//!   `galley_pos.y + i * row_h` 定位，因此不需要依赖 Galley 的内部行结构。
-//!   前提是文本不自动折行（desired_width = ∞），这也正是 Notepad++ 的默认行为。
+//!   行号槽和文本框都放在 `horizontal_top` 里，两者顶部对齐。
+//!
+//!   行号**不再**假设「逻辑行 i = 第 i 个渲染行」——开了自动折行之后，
+//!   一个逻辑行会占多个渲染行，那个假设会直接错位。现在的做法是遍历
+//!   `Galley.rows`：一个 `Row` 就是折行后的一段可见行，`ends_with_newline`
+//!   为 true 说明这段是该逻辑行的最后一段。于是：
+//!     · 行号只画在逻辑行的第一段上（`prev_ended` 为真时）；
+//!     · 当前行高亮从该行第一段的 top 画到最后一段的 bottom；
+//!     · 转到行需要滚动时，取该行第一段的 top。
+//!   这套映射对「折行 / 不折行」是同一条路径，不会出现两套逻辑各错一半。
+//!
+//!   这也意味着不再需要自己按 `i * row_h` 算 y：行高直接从 `Row.rect` 拿，
+//!   将来行高不等（比如混排行内公式）也不会崩。
 
 use eframe::egui::{self, Align2, Color32, FontId, Stroke};
 
@@ -53,6 +63,7 @@ pub struct EditorOut {
     pub zoom_delta: f32,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn show(
     ui: &mut egui::Ui,
     doc: &mut Document,
@@ -60,6 +71,7 @@ pub fn show(
     dark: bool,
     font_size: f32,
     show_numbers: bool,
+    wrap: bool,
     pending_select: &mut Option<(usize, usize)>,
     reveal: Option<usize>,
 ) -> EditorOut {
@@ -77,6 +89,18 @@ pub fn show(
     };
     let content_h = lines as f32 * row_h + row_h;
 
+    // 折行宽度：必须在进入 ScrollArea 之前量，因为横向滚动的 ScrollArea
+    // 给内容区的可用宽度是「无限」的，进去再量就没有意义了。
+    // 留 14px 余量给可能出现的纵向滚动条，避免刚好卡在边界上多出一条横向滚动条。
+    let viewport_w = ui.available_width();
+    let wrap_w = if wrap {
+        (viewport_w - gutter_w - 14.0).max(120.0)
+    } else {
+        f32::INFINITY
+    };
+    // 折行时内容高度事先不可知，行号槽先按一行高占位，稍后按 galley 实际高度补画。
+    let gutter_h = if wrap { row_h } else { content_h };
+
     let syntax = doc.syntax.clone();
     let revision = doc.revision;
     let doc_id = doc.id;
@@ -93,10 +117,13 @@ pub fn show(
                 ui.spacing_mut().item_spacing.x = 0.0;
 
                 let (gutter_rect, _) =
-                    ui.allocate_exact_size(egui::vec2(gutter_w, content_h), egui::Sense::hover());
+                    ui.allocate_exact_size(egui::vec2(gutter_w, gutter_h), egui::Sense::hover());
 
-                let mut layouter = |ui: &egui::Ui, text: &str, _wrap_width: f32| {
-                    let job = hl.layout_job(text, &syntax, dark, revision, font_size);
+                let mut layouter = |ui: &egui::Ui, text: &str, wrap_width: f32| {
+                    let mut job = hl.layout_job(text, &syntax, dark, revision, font_size);
+                    // 注意：不可折行时 TextEdit 传进来的 wrap_width 是「可用宽度」，
+                    // 直接用它就会强制折行，所以必须显式覆盖成无限。
+                    job.wrap.max_width = if wrap { wrap_width.max(1.0) } else { f32::INFINITY };
                     ui.fonts(|f| f.layout_job(job))
                 };
 
@@ -104,7 +131,7 @@ pub fn show(
                     .id(egui::Id::new(("notepad-rs-editor", doc_id)))
                     .font(font.clone())
                     .code_editor()
-                    .desired_width(f32::INFINITY)
+                    .desired_width(wrap_w)
                     .frame(false)
                     .layouter(&mut layouter)
                     .show(ui);
@@ -114,6 +141,8 @@ pub fn show(
 
             let (gutter_rect, text_out) = inner.inner;
 
+            // galley 是 Arc，clone 一下避免后面 move text_out.state 时的借用冲突
+            let galley = text_out.galley.clone();
             let galley_top = text_out.galley_pos.y;
             let editor_id = text_out.response.id;
             let changed = text_out.response.changed();
@@ -162,9 +191,47 @@ pub fn show(
                 ui.ctx().request_repaint();
             }
 
+            // ---- 逐渲染行扫描：逻辑行号 / 当前行范围 / 目标行 y ----
+            // 一遍走完：折行时一个逻辑行有多个 Row，靠 ends_with_newline 划分。
+            let clip = ui.clip_rect();
+            let mut numbers: Vec<(f32, usize)> = Vec::with_capacity(64);
+            let mut band: Option<(f32, f32)> = None;
+            let mut reveal_y: Option<f32> = None;
+            let mut line_no = 1usize;
+            let mut prev_ended = true;
+
+            for row in galley.rows.iter() {
+                let top = galley_top + row.rect.top();
+                let bot = galley_top + row.rect.bottom();
+
+                if line_no == doc.caret_line {
+                    // 折行时当前行跨多段：第一段定上边界，后续段不断压低边界
+                    band = Some(match band {
+                        Some((s, _)) => (s, bot),
+                        None => (top, bot),
+                    });
+                }
+
+                if prev_ended {
+                    if let Some(target) = reveal {
+                        if reveal_y.is_none() && line_no == target + 1 {
+                            reveal_y = Some(top);
+                        }
+                    }
+                    // 只收集视口内的行号，10 万行的文件也不会卡在画字上
+                    if show_numbers && bot >= clip.top() && top <= clip.bottom() {
+                        numbers.push((top, line_no));
+                    }
+                }
+
+                if row.ends_with_newline {
+                    line_no += 1;
+                }
+                prev_ended = row.ends_with_newline;
+            }
+
             // ---- 滚动到指定行 ----
-            if let Some(line0) = reveal {
-                let y = galley_top + line0 as f32 * row_h;
+            if let Some(y) = reveal_y {
                 let rect = egui::Rect::from_min_size(
                     egui::pos2(gutter_rect.left(), y),
                     egui::vec2(ui.available_width().max(400.0), row_h),
@@ -175,43 +242,45 @@ pub fn show(
             // ---- 行号槽 ----
             if show_numbers && gutter_w > 0.0 {
                 let painter = ui.painter();
-                painter.rect_filled(gutter_rect, 0.0, pal.gutter_bg);
 
-                let band_y = galley_top + doc.caret_line.saturating_sub(1) as f32 * row_h;
-                painter.rect_filled(
-                    egui::Rect::from_min_size(
-                        egui::pos2(gutter_rect.left(), band_y),
-                        egui::vec2(gutter_w, row_h),
-                    ),
-                    0.0,
-                    pal.active_line,
+                // 折行时内容比占位高度长，槽底要跟着 galley 走，否则下半截露底色
+                let bottom = gutter_rect.bottom().max(galley_top + galley.size().y);
+                let full = egui::Rect::from_min_max(
+                    gutter_rect.min,
+                    egui::pos2(gutter_rect.right(), bottom),
                 );
+                painter.rect_filled(full, 0.0, pal.gutter_bg);
+
+                if let Some((top, bot)) = band {
+                    painter.rect_filled(
+                        egui::Rect::from_min_max(
+                            egui::pos2(full.left(), top),
+                            egui::pos2(full.right(), bot),
+                        ),
+                        0.0,
+                        pal.active_line,
+                    );
+                }
 
                 painter.line_segment(
                     [
-                        egui::pos2(gutter_rect.right() - 0.5, gutter_rect.top()),
-                        egui::pos2(gutter_rect.right() - 0.5, gutter_rect.bottom()),
+                        egui::pos2(full.right() - 0.5, full.top()),
+                        egui::pos2(full.right() - 0.5, full.bottom()),
                     ],
                     Stroke::new(1.0, pal.border),
                 );
 
-                // 只画视口内的行号，10 万行的文件也不会卡
-                let clip = ui.clip_rect();
-                let first = (((clip.top() - galley_top) / row_h).floor() as isize).max(0) as usize;
-                let last = ((((clip.bottom() - galley_top) / row_h).ceil() as isize).max(0) as usize)
-                    .min(lines.saturating_sub(1));
                 let num_font = FontId::monospace(font_size * 0.9);
-                for i in first..=last {
-                    let y = galley_top + i as f32 * row_h;
-                    let color = if i + 1 == doc.caret_line {
+                for (top, n) in numbers {
+                    let color = if n == doc.caret_line {
                         pal.gutter_active
                     } else {
                         pal.gutter_fg
                     };
                     painter.text(
-                        egui::pos2(gutter_rect.right() - 7.0, y),
+                        egui::pos2(full.right() - 7.0, top),
                         Align2::RIGHT_TOP,
-                        format!("{}", i + 1),
+                        format!("{}", n),
                         num_font.clone(),
                         color,
                     );

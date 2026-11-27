@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Settings {
     /// 深色主题
     pub dark: bool,
@@ -12,6 +13,8 @@ pub struct Settings {
     pub font_size: f32,
     /// 显示行号
     pub show_line_numbers: bool,
+    /// 自动折行（长行按窗口宽度换行显示）
+    pub word_wrap: bool,
     /// 显示工具栏
     pub show_toolbar: bool,
     /// 启动时恢复上次打开的标签
@@ -30,6 +33,7 @@ impl Default for Settings {
             dark: true,
             font_size: 14.0,
             show_line_numbers: true,
+            word_wrap: false,
             show_toolbar: true,
             restore_session: true,
             recent: Vec::new(),
