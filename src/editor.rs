@@ -89,10 +89,6 @@ pub fn show(
     };
     let content_h = lines as f32 * row_h + row_h;
 
-    // 折行宽度不能在这里用 `ui.available_width()` 量：横向滚动的 ScrollArea 给内容区
-    // 的可用宽度是「无限」，而且面板外边距与 DPI 缩放的换算容易差几十像素，
-    // 差一点文字就会顶到窗口右边缘被裁掉（实测差 17px 就裁掉半个单词）。
-    // 靠得住的是滚动区的 clip rect，所以放到闭包里、行号槽占位之后再算。
     // 折行时内容高度事先不可知，行号槽先按一行高占位，稍后按 galley 实际高度补画。
     let gutter_h = if wrap { row_h } else { content_h };
 
@@ -103,7 +99,16 @@ pub fn show(
     // 面板底色（在滚动区之外画，避免滚动时露出白底）
     ui.painter().rect_filled(ui.max_rect(), 0.0, pal.bg);
 
-    egui::ScrollArea::both()
+    // 折行时必须用「仅纵向」的滚动区：横向滚动区给内容区的可用宽度是无限的，
+    // 任何基于 available_width 的折算都只能靠猜，实测差几十像素就会把行尾裁掉。
+    // 只开纵向滚动后，available_width 就等于真正的可见宽度，折行宽度自然准确。
+    let scroll = if wrap {
+        egui::ScrollArea::vertical()
+    } else {
+        egui::ScrollArea::both()
+    };
+
+    scroll
         .auto_shrink([false, false])
         .show(ui, |ui| {
             let mut zoom_delta = 0.0f32;
@@ -114,9 +119,9 @@ pub fn show(
                 let (gutter_rect, _) =
                     ui.allocate_exact_size(egui::vec2(gutter_w, gutter_h), egui::Sense::hover());
 
-                // clip 右边界就是内容区真正的可见右边界；再留 16px 给纵向滚动条。
+                // 行号槽占完之后剩下的宽度，就是文本可以用的宽度。
                 let wrap_w = if wrap {
-                    (ui.clip_rect().right() - gutter_rect.right() - 16.0).max(120.0)
+                    (ui.available_width() - 8.0).max(120.0)
                 } else {
                     f32::INFINITY
                 };
