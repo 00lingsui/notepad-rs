@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use eframe::egui::{self, Align2, Color32, Key, Modifiers, RichText};
 
+use crate::block::BlockSel;
 use crate::config::Settings;
 use crate::document::{char_to_byte, encoding_label, to_encoding, Document, Eol};
 use crate::editor::{self, Palette};
@@ -172,6 +173,32 @@ impl NotepadApp {
         }
 
         app.apply_theme(&cc.egui_ctx);
+
+        // 开发/验证用：预设一个列选，方便截图核对几何（正常使用不会触发）
+        //   NOTEPAD_RS_BLOCK_DEMO=1 → 第 2–5 行、第 10–12 列的矩形块
+        //   NOTEPAD_RS_BLOCK_DEMO=2 → 同上位置的零宽插入点
+        if let Ok(mode) = std::env::var("NOTEPAD_RS_BLOCK_DEMO") {
+            if let Some(d) = app.docs.get(app.active) {
+                let sel = if mode == "2" {
+                    BlockSel {
+                        anchor_line: 1,
+                        anchor_col: 10,
+                        caret_line: 4,
+                        caret_col: 10,
+                    }
+                } else {
+                    BlockSel {
+                        anchor_line: 1,
+                        anchor_col: 9,
+                        caret_line: 4,
+                        caret_col: 12,
+                    }
+                };
+                app.block.sel = Some(sel);
+                app.block.doc = Some(d.id);
+            }
+        }
+
         app
     }
 
