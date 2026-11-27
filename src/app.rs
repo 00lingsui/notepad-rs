@@ -1036,18 +1036,17 @@ impl NotepadApp {
                 }
 
                 if let Some(sel) = self.block.sel {
-                    if !sel.is_empty() {
-                        ui.separator();
-                        ui.label(
-                            RichText::new(format!(
-                                "列选 {} 行 × {} 列",
-                                sel.line_count(),
-                                sel.col_count()
-                            ))
+                    let text = if sel.is_empty() {
+                        format!("列编辑 {} 行 · 第 {} 列", sel.line_count(), sel.c0() + 1)
+                    } else {
+                        format!("列选 {} 行 × {} 列", sel.line_count(), sel.col_count())
+                    };
+                    ui.separator();
+                    ui.label(
+                        RichText::new(text)
                             .size(12.0)
                             .color(Color32::from_rgb(0x2F, 0x6F, 0xB8)),
-                        );
-                    }
+                    );
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

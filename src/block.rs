@@ -6,6 +6,10 @@
 //! 列范围是半开区间 `[c0, c1)`——列按**字符**计，不是显示列，
 //! 所以一个汉字占一列。制表符也按一个字符算，块边界在含制表符的行上
 //! 会和屏幕上的矩形有些许偏差（epaint 排版时把 \t 展开了）。
+//!
+//! 交互模型：选区在编辑后**不收掉**，而是塌缩成同一列的零宽选区，
+//! 于是连续敲键等于「在每一行的这一列同时输入」，退格 / Delete 也逐行生效。
+//! 退出列选只有三种方式：Esc、方向键、以及不带 Alt 的点击。
 
 use crate::document::Document;
 
@@ -47,7 +51,7 @@ impl BlockSel {
         self.anchor_col.max(self.caret_col)
     }
 
-    /// 宽度为 0，实际没有选中任何字符
+    /// 宽度为 0：没有选中字符，只是一个「多行插入点」
     pub fn is_empty(&self) -> bool {
         self.c0() == self.c1()
     }
@@ -58,6 +62,11 @@ impl BlockSel {
 
     pub fn col_count(&self) -> usize {
         self.c1() - self.c0()
+    }
+
+    fn collapse_to(&mut self, col: usize) {
+        self.anchor_col = col;
+        self.caret_col = col;
     }
 }
 
@@ -114,14 +123,19 @@ fn caret_byte_at(text: &str, line: usize, col: usize) -> usize {
 }
 
 impl BlockSel {
+    /// 把行范围收进文档实际行数内
+    fn clamp_lines(&self, doc: &Document) -> (usize, usize) {
+        let last = doc.text.matches('\n').count();
+        (self.l0().min(last), self.l1().min(last))
+    }
+}
+
+impl BlockSel {
     /// 复制成剪贴板文本：每行取 `[c0, c1)`，短行右补空格对齐，
     /// 行间用 CRLF（Windows 剪贴板的习惯）。
     pub fn extract(&self, text: &str) -> String {
         let starts = line_starts(text);
-        if starts.is_empty() {
-            return String::new();
-        }
-        let last = starts.len() - 1;
+        let last = starts.len().saturating_sub(1);
         let l0 = self.l0().min(last);
         let l1 = self.l1().min(last);
         let width = self.col_count();
@@ -142,57 +156,65 @@ impl BlockSel {
         out
     }
 
-    /// 删除块内容
-    pub fn delete(&self, doc: &mut Document) -> bool {
-        self.replace_each(doc, None)
+    /// 打字：块内每行同一段换成 `s`，然后把选区收成插入点右侧。
+    pub fn type_text(&mut self, doc: &mut Document, s: &str) -> bool {
+        let cursor = self.c0() + s.chars().count();
+        let changed = self.rewrite(doc, self.c0(), self.c1(), Some(s), cursor);
+        self.collapse_to(cursor);
+        changed
     }
 
-    /// 用同一段文本替换块内每行（打字、单行粘贴）；空块即逐行插入
-    pub fn replace_each(&self, doc: &mut Document, repl: Option<&str>) -> bool {
-        let starts = line_starts(&doc.text);
-        if starts.is_empty() {
-            return false;
-        }
-        let last = starts.len() - 1;
-        let l0 = self.l0().min(last);
-        let l1 = self.l1().min(last);
-        let mut text = std::mem::take(&mut doc.text);
-        let mut changed = false;
-        // 从下往上改：下面的编辑不会让上面的字节下标失效
-        for line in (l0..=l1).rev() {
-            let a = col_byte(&text, &starts, line, self.c0());
-            let b = col_byte(&text, &starts, line, self.c1());
-            if a == b && repl.is_none() {
-                continue;
+    /// 删除块；块是零宽时删掉左边一个字符（多行同时退格）
+    pub fn backspace(&mut self, doc: &mut Document) -> bool {
+        if self.is_empty() {
+            if self.c0() == 0 {
+                return false;
             }
-            text.replace_range(a..b, repl.unwrap_or(""));
-            changed = true;
+            let (c0, c1) = (self.c0() - 1, self.c0());
+            let changed = self.rewrite(doc, c0, c1, None, c0);
+            self.collapse_to(c0);
+            changed
+        } else {
+            self.delete_block(doc)
         }
-        let caret_byte = caret_byte_at(&text, l0, self.c0());
-        finish(doc, text, caret_byte, changed)
+    }
+
+    /// 删除块；块是零宽时删掉右边一个字符
+    pub fn delete_forward(&mut self, doc: &mut Document) -> bool {
+        if self.is_empty() {
+            let c0 = self.c0();
+            self.rewrite(doc, c0, c0 + 1, None, c0)
+        } else {
+            self.delete_block(doc)
+        }
+    }
+
+    /// 删掉块内容，选区塌缩到块左边界
+    pub fn delete_block(&mut self, doc: &mut Document) -> bool {
+        let c0 = self.c0();
+        let changed = self.rewrite(doc, self.c0(), self.c1(), None, c0);
+        self.collapse_to(c0);
+        changed
     }
 
     /// 粘贴：剪贴板多行时逐行贴进块内各行；单行则贴到每行同一位置。
-    pub fn paste(&self, doc: &mut Document, clip: &str) -> bool {
+    pub fn paste(&mut self, doc: &mut Document, clip: &str) -> bool {
         let normalized = clip.replace("\r\n", "\n").replace('\r', "\n");
         let mut parts: Vec<&str> = normalized.split('\n').collect();
         if parts.len() > 1 && parts.last() == Some(&"") {
             parts.pop();
         }
+
         if parts.len() <= 1 {
-            let s = parts.first().copied().unwrap_or("");
-            return self.replace_each(doc, Some(s));
+            let s = parts.first().copied().unwrap_or("").to_string();
+            return self.type_text(doc, &s);
         }
 
+        let (l0, l1) = self.clamp_lines(doc);
         let starts = line_starts(&doc.text);
-        if starts.is_empty() {
-            return false;
-        }
-        let last = starts.len() - 1;
-        let l0 = self.l0().min(last);
-        let l1 = self.l1().min(last);
         let mut text = std::mem::take(&mut doc.text);
         let mut changed = false;
+        // 从下往上改：下面的编辑不会让上面的字节下标失效
         for line in (l0..=l1).rev() {
             let Some(part) = parts.get(line - l0).copied() else {
                 continue;
@@ -203,11 +225,41 @@ impl BlockSel {
             changed = true;
         }
         let caret_byte = caret_byte_at(&text, l0, self.c0());
+        let changed = finish(doc, text, caret_byte, changed);
+        let c0 = self.c0();
+        self.collapse_to(c0);
+        changed
+    }
+
+    /// 逐行把 `[c0, c1)` 换成 `repl`（None 即删除），光标落到 (l0, cursor_col)
+    fn rewrite(
+        &self,
+        doc: &mut Document,
+        c0: usize,
+        c1: usize,
+        repl: Option<&str>,
+        cursor_col: usize,
+    ) -> bool {
+        let (l0, l1) = self.clamp_lines(doc);
+        let starts = line_starts(&doc.text);
+        let mut text = std::mem::take(&mut doc.text);
+        let mut changed = false;
+        // 从下往上改：下面的编辑不会让上面的字节下标失效
+        for line in (l0..=l1).rev() {
+            let a = col_byte(&text, &starts, line, c0);
+            let b = col_byte(&text, &starts, line, c1);
+            if a == b && repl.is_none() {
+                continue;
+            }
+            text.replace_range(a..b, repl.unwrap_or(""));
+            changed = true;
+        }
+        let caret_byte = caret_byte_at(&text, l0, cursor_col);
         finish(doc, text, caret_byte, changed)
     }
 }
 
-/// 把改好的文本装回文档，并把光标落到块左上角
+/// 把改好的文本装回文档，并把光标放到指定位置
 fn finish(doc: &mut Document, text: String, caret_byte: usize, changed: bool) -> bool {
     doc.text = text;
     if changed {
@@ -234,19 +286,23 @@ mod tests {
         }
     }
 
+    fn doc(text: &str) -> Document {
+        let mut d = Document::untitled(1, 1);
+        d.text = text.to_string();
+        d.recount();
+        d
+    }
+
     #[test]
     fn extract_pads_short_lines() {
-        let text = "abcdef\nab\nabcd";
         let s = sel(0, 1, 2, 4);
-        assert_eq!(s.extract(text), "bcd\r\nb  \r\nbcd");
+        assert_eq!(s.extract("abcdef\nab\nabcd"), "bcd\r\nb  \r\nbcd");
     }
 
     #[test]
     fn column_order_does_not_matter() {
         let a = sel(0, 1, 2, 4);
         let b = sel(2, 4, 0, 1);
-        assert_eq!(a.l0(), b.l0());
-        assert_eq!(a.c1(), b.c1());
         assert_eq!(a.extract("abcdef\nab\nabcd"), b.extract("abcdef\nab\nabcd"));
     }
 
@@ -261,43 +317,76 @@ mod tests {
 
     #[test]
     fn delete_block_keeps_rest() {
-        let mut doc = Document::untitled(1, 1);
-        doc.text = "abcdef\nabcdef\nabcdef".to_string();
-        doc.recount();
-        let s = sel(0, 2, 2, 4);
-        assert!(s.delete(&mut doc));
-        assert_eq!(doc.text, "abef\nabef\nabef");
-        assert_eq!(doc.caret, 2);
+        let mut d = doc("abcdef\nabcdef\nabcdef");
+        let mut s = sel(0, 2, 2, 4);
+        assert!(s.delete_block(&mut d));
+        assert_eq!(d.text, "abef\nabef\nabef");
+        assert_eq!(d.caret, 2);
+        assert!(s.is_empty());
+        assert_eq!(s.c0(), 2);
     }
 
     #[test]
     fn delete_beyond_line_end_is_noop() {
-        let mut doc = Document::untitled(1, 1);
-        doc.text = "ab\nabcd".to_string();
-        doc.recount();
-        let s = sel(0, 5, 1, 8);
-        assert!(!s.delete(&mut doc));
-        assert_eq!(doc.text, "ab\nabcd");
+        let mut d = doc("ab\nabcd");
+        let mut s = sel(0, 5, 1, 8);
+        assert!(!s.delete_block(&mut d));
+        assert_eq!(d.text, "ab\nabcd");
     }
 
     #[test]
-    fn typing_replaces_block_on_every_line() {
-        let mut doc = Document::untitled(1, 1);
-        doc.text = "a1\nb2\nc3".to_string();
-        doc.recount();
-        let s = sel(0, 1, 2, 2);
-        assert!(s.replace_each(&mut doc, Some("X")));
-        assert_eq!(doc.text, "aX\nbX\ncX");
+    fn typing_keeps_block_alive_at_next_column() {
+        let mut d = doc("a1\nb2\nc3");
+        let mut s = sel(0, 1, 2, 2);
+        assert!(s.type_text(&mut d, "o"));
+        assert_eq!(d.text, "ao\nbo\nco");
+        // 选区塌缩到第 2 列，继续打字仍然是逐行插入
+        assert_eq!(s.c0(), 2);
+        assert!(s.is_empty());
+        assert!(s.type_text(&mut d, "k"));
+        assert_eq!(d.text, "aok\nbok\ncok");
+    }
+
+    #[test]
+    fn backspace_on_collapsed_block_deletes_one_column() {
+        let mut d = doc("ax\nbx");
+        let mut s = sel(0, 2, 1, 2);
+        assert!(s.is_empty());
+        assert!(s.backspace(&mut d));
+        assert_eq!(d.text, "a\nb");
+        assert_eq!(s.c0(), 1);
+    }
+
+    #[test]
+    fn backspace_at_column_zero_does_nothing() {
+        let mut d = doc("ax\nbx");
+        let mut s = sel(0, 0, 1, 0);
+        assert!(!s.backspace(&mut d));
+        assert_eq!(d.text, "ax\nbx");
+    }
+
+    #[test]
+    fn delete_forward_removes_one_column() {
+        let mut d = doc("abc\nxyz");
+        let mut s = sel(0, 1, 1, 1);
+        assert!(s.delete_forward(&mut d));
+        assert_eq!(d.text, "ac\nxz");
     }
 
     #[test]
     fn multi_line_paste_goes_line_by_line() {
-        let mut doc = Document::untitled(1, 1);
-        doc.text = "a\nb\nc".to_string();
-        doc.recount();
-        let s = sel(0, 1, 2, 1);
-        assert!(s.paste(&mut doc, "1\r\n2\r\n3\r\n"));
-        assert_eq!(doc.text, "a1\nb2\nc3");
+        let mut d = doc("a\nb\nc");
+        let mut s = sel(0, 1, 2, 1);
+        assert!(s.paste(&mut d, "1\r\n2\r\n3\r\n"));
+        assert_eq!(d.text, "a1\nb2\nc3");
+    }
+
+    #[test]
+    fn single_line_paste_hits_every_line() {
+        let mut d = doc("a\nb");
+        let mut s = sel(0, 1, 1, 1);
+        assert!(s.paste(&mut d, "XY"));
+        assert_eq!(d.text, "aXY\nbXY");
     }
 
     #[test]
@@ -306,5 +395,13 @@ mod tests {
         let starts = line_starts(text);
         let (s, e) = line_bounds(text, &starts, 0);
         assert_eq!(&text[s..e], "abc");
+    }
+
+    #[test]
+    fn block_beyond_last_line_is_clamped() {
+        let mut d = doc("a\nb");
+        let mut s = sel(0, 1, 9, 1);
+        assert!(s.type_text(&mut d, "!"));
+        assert_eq!(d.text, "a!\nb!");
     }
 }

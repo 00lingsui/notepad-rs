@@ -35,6 +35,8 @@ pub struct Palette {
     pub selection: Color32,
     /// 列选矩形（半透明，盖在文字之上）
     pub block_sel: Color32,
+    /// 零宽列选的插入点竖条
+    pub block_caret: Color32,
 }
 
 impl Palette {
@@ -49,6 +51,7 @@ impl Palette {
                 border: Color32::from_rgb(0x2C, 0x32, 0x3B),
                 selection: Color32::from_rgb(0x2F, 0x4A, 0x6B),
                 block_sel: Color32::from_rgba_unmultiplied(0x46, 0x74, 0xB4, 110),
+                block_caret: Color32::from_rgb(0x7A, 0xB0, 0xEA),
             }
         } else {
             Self {
@@ -60,6 +63,7 @@ impl Palette {
                 border: Color32::from_rgb(0xDD, 0xDF, 0xE3),
                 selection: Color32::from_rgb(0xB4, 0xD3, 0xF5),
                 block_sel: Color32::from_rgba_unmultiplied(0x6E, 0x9E, 0xD8, 110),
+                block_caret: Color32::from_rgb(0x2F, 0x6F, 0xB8),
             }
         }
     }
@@ -138,9 +142,9 @@ fn handle_block_keys(
     doc: &mut Document,
     state: &mut BlockState,
 ) -> (bool, Option<(usize, usize)>) {
-    let Some(sel) = state.sel else {
+    if state.sel.is_none() {
         return (false, None);
-    };
+    }
 
     let events = ctx.input(|i| i.events.clone());
     let mut typed = String::new();
@@ -181,39 +185,35 @@ fn handle_block_keys(
 
     ctx.input_mut(|i| i.events.retain(|e| !block_takes(e)));
 
-    let (mut changed, mut cursor) = (false, None);
-
-    if copy || cut {
-        let payload = sel.extract(&doc.text);
-        if !payload.is_empty() {
-            ctx.copy_text(payload);
+    let mut changed = false;
+    if let Some(sel) = state.sel.as_mut() {
+        if copy || cut {
+            let payload = sel.extract(&doc.text);
+            if !payload.is_empty() {
+                ctx.copy_text(payload);
+            }
         }
-    }
-    if cut {
-        changed |= sel.delete(doc);
-        state.clear();
-        cursor = Some((doc.caret, doc.caret));
-    }
-    if let Some(s) = paste {
-        changed |= sel.paste(doc, &s);
-        state.clear();
-        cursor = Some((doc.caret, doc.caret));
-    }
-    if !typed.is_empty() {
-        changed |= sel.replace_each(doc, Some(&typed));
-        state.clear();
-        cursor = Some((doc.caret, doc.caret));
-    }
-    if back > 0 || del {
-        changed |= sel.delete(doc);
-        state.clear();
-        cursor = Some((doc.caret, doc.caret));
+        if cut {
+            changed |= sel.delete_block(doc);
+        }
+        if let Some(s) = paste {
+            changed |= sel.paste(doc, &s);
+        }
+        if !typed.is_empty() {
+            changed |= sel.type_text(doc, &typed);
+        }
+        for _ in 0..back {
+            changed |= sel.backspace(doc);
+        }
+        if del {
+            changed |= sel.delete_forward(doc);
+        }
     }
 
     if changed {
         ctx.request_repaint();
     }
-    (changed, cursor)
+    (changed, Some((doc.caret, doc.caret)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -472,12 +472,27 @@ pub fn show(
             block.dragging = false;
         }
 
-        // ---- 列选：矩形 ----
+        // ---- 列选：矩形 / 插入点 ----
         if let Some(sel) = block.sel {
-            if !sel.is_empty() {
-                let painter = ui.painter();
+            let painter = ui.painter();
+            let l0 = sel.l0();
+            let l1 = sel.l1();
+            if sel.is_empty() {
+                // 零宽块 = 多行插入点，画一条竖条，否则用户看不到位置
+                let x = text_left + sel.c0() as f32 * char_w;
                 for g in &rows {
-                    if g.line < sel.l0() || g.line > sel.l1() {
+                    if g.line < l0 || g.line > l1 {
+                        continue;
+                    }
+                    painter.rect_filled(
+                        Rect::from_min_max(egui::pos2(x, g.top), egui::pos2(x + 2.0, g.bot)),
+                        0.0,
+                        pal.block_caret,
+                    );
+                }
+            } else {
+                for g in &rows {
+                    if g.line < l0 || g.line > l1 {
                         continue;
                     }
                     let a = sel.c0().saturating_sub(g.base);
