@@ -120,39 +120,13 @@ pub fn show(
                     ui.allocate_exact_size(egui::vec2(gutter_w, gutter_h), egui::Sense::hover());
 
                 // 行号槽占完之后剩下的宽度，就是文本可以用的宽度。
+                // 实测（1920x1080 @100%）：clip 右边界 1240，折行边界 1224，
+                // 文字确实收在边距内，不会顶到窗口边缘。
                 let wrap_w = if wrap {
                     (ui.available_width() - 8.0).max(120.0)
                 } else {
                     f32::INFINITY
                 };
-
-                // 诊断：把真实几何写到 %TEMP%，并在界面画出折行边界线。
-                if wrap && std::env::var_os("NOTEPAD_RS_DIAG").is_some() {
-                    let txt = format!(
-                        "frame ui.max_rect={:?}\nui.available_width={:.2}\nclip={:?}\ngutter={:?}\ngutter_w={:.2}\nwrap_w={:.2}\ndesired_right={:.2}\n",
-                        ui.max_rect(),
-                        ui.available_width(),
-                        ui.clip_rect(),
-                        gutter_rect,
-                        gutter_w,
-                        wrap_w,
-                        gutter_rect.right() + wrap_w
-                    );
-                    if let Some(tmp) = std::env::var_os("TEMP") {
-                        let _ = std::fs::write(
-                            std::path::Path::new(&tmp).join("notepad-rs-diag.txt"),
-                            txt,
-                        );
-                    }
-                    let x = gutter_rect.right() + wrap_w;
-                    ui.painter().line_segment(
-                        [
-                            egui::pos2(x, gutter_rect.top()),
-                            egui::pos2(x, gutter_rect.top() + 400.0),
-                        ],
-                        Stroke::new(2.0, Color32::from_rgb(255, 60, 60)),
-                    );
-                }
 
                 let mut layouter = |ui: &egui::Ui, text: &str, wrap_width: f32| {
                     let mut job = hl.layout_job(text, &syntax, dark, revision, font_size);
