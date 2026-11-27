@@ -1,0 +1,28 @@
+[package]
+name = "notepad-rs"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.81"
+description = "A Notepad++-like code editor for Windows, written in pure Rust"
+license = "MIT"
+
+[dependencies]
+eframe = "0.31.1"
+syntect = { version = "5.3", default-features = false, features = [
+    "default-fancy",
+    "parsing",
+    "dump-load",
+] }
+rfd = "0.15"
+encoding_rs = "0.8"
+chardetng = "0.1"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+time = { version = "0.3", features = ["local-offset"] }
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+codegen-units = 4
+strip = true
