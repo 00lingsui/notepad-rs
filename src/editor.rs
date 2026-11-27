@@ -126,6 +126,34 @@ pub fn show(
                     f32::INFINITY
                 };
 
+                // 诊断：把真实几何写到 %TEMP%，并在界面画出折行边界线。
+                if wrap && std::env::var_os("NOTEPAD_RS_DIAG").is_some() {
+                    let txt = format!(
+                        "frame ui.max_rect={:?}\nui.available_width={:.2}\nclip={:?}\ngutter={:?}\ngutter_w={:.2}\nwrap_w={:.2}\ndesired_right={:.2}\n",
+                        ui.max_rect(),
+                        ui.available_width(),
+                        ui.clip_rect(),
+                        gutter_rect,
+                        gutter_w,
+                        wrap_w,
+                        gutter_rect.right() + wrap_w
+                    );
+                    if let Some(tmp) = std::env::var_os("TEMP") {
+                        let _ = std::fs::write(
+                            std::path::Path::new(&tmp).join("notepad-rs-diag.txt"),
+                            txt,
+                        );
+                    }
+                    let x = gutter_rect.right() + wrap_w;
+                    ui.painter().line_segment(
+                        [
+                            egui::pos2(x, gutter_rect.top()),
+                            egui::pos2(x, gutter_rect.top() + 400.0),
+                        ],
+                        Stroke::new(2.0, Color32::from_rgb(255, 60, 60)),
+                    );
+                }
+
                 let mut layouter = |ui: &egui::Ui, text: &str, wrap_width: f32| {
                     let mut job = hl.layout_job(text, &syntax, dark, revision, font_size);
                     // 注意：不可折行时 TextEdit 传进来的 wrap_width 是「可用宽度」，
