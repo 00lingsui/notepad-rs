@@ -76,6 +76,8 @@ pub struct NotepadApp {
 
     hl: Highlighter,
     find: FindState,
+    /// 列选（Alt+拖拽）状态
+    block: editor::BlockState,
 
     // 跨帧的一次性请求
     pending_select: Option<(usize, usize)>,
@@ -127,6 +129,7 @@ impl NotepadApp {
             applied_dark: false,
             hl: Highlighter::new(),
             find: FindState::default(),
+            block: editor::BlockState::default(),
             pending_select: None,
             pending_reveal: None,
             goto_open: false,
@@ -804,8 +807,13 @@ impl NotepadApp {
             self.insert_datetime();
             ui.close_menu();
         }
+        if ui.button("取消列选\t\tEsc").clicked() {
+            self.block.clear();
+            ui.close_menu();
+        }
         ui.separator();
         ui.weak("撤销/重做、复制/粘贴/剪切用系统快捷键");
+        ui.weak("Alt + 拖拽 = 列选（矩形块），选中后可直接键入 / 删除 / 复制粘贴");
     }
 
     fn search_menu(&mut self, ui: &mut egui::Ui) {
@@ -1027,6 +1035,21 @@ impl NotepadApp {
                     }
                 }
 
+                if let Some(sel) = self.block.sel {
+                    if !sel.is_empty() {
+                        ui.separator();
+                        ui.label(
+                            RichText::new(format!(
+                                "列选 {} 行 × {} 列",
+                                sel.line_count(),
+                                sel.col_count()
+                            ))
+                            .size(12.0)
+                            .color(Color32::from_rgb(0x2F, 0x6F, 0xB8)),
+                        );
+                    }
+                }
+
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if let Some(t) = &toast {
                         ui.label(
@@ -1136,6 +1159,7 @@ impl NotepadApp {
                 self.settings.word_wrap,
                 &mut self.pending_select,
                 reveal,
+                &mut self.block,
             );
             if out.zoom_delta != 0.0 {
                 let size = self.settings.font_size + out.zoom_delta * 0.05;
@@ -1233,6 +1257,7 @@ impl NotepadApp {
             ("Ctrl+Z / Ctrl+Y", "撤销 / 重做"),
             ("F5", "插入日期时间"),
             ("Alt+Z", "自动折行"),
+            ("Alt+拖拽", "列选（矩形块）"),
             ("F11", "全屏"),
             ("Ctrl+滚轮", "缩放字号"),
             ("Esc", "关闭查找栏 / 对话框"),
