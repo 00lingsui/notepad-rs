@@ -1,4 +1,5 @@
 /target
 /dist
+/.ci
 build.log
 *.pdb
