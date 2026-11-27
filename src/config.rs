@@ -59,8 +59,14 @@ impl Settings {
     }
 
     pub fn load() -> Self {
-        match std::fs::read_to_string(Self::path()) {
-            Ok(s) => serde_json::from_str(&s).unwrap_or_default(),
+        // 用 read（字节）而不是 read_to_string：配置文件被记事本另存过之后会带 UTF-8 BOM，
+        // 直接 from_str 会解析失败并静默回退默认值——用户会以为「设置全丢了」。
+        match std::fs::read(Self::path()) {
+            Ok(bytes) => {
+                let text = String::from_utf8_lossy(&bytes);
+                let text = text.trim_start_matches('\u{feff}');
+                serde_json::from_str(text).unwrap_or_default()
+            }
             Err(_) => Self::default(),
         }
     }
