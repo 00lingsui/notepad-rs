@@ -455,6 +455,8 @@ pub fn show(
                     block.sel = Some(BlockSel::new(line, col));
                     block.dragging = true;
                     block.doc = Some(doc_id);
+                    // 列选的键盘接管要求编辑器有焦点，这里主动要一次
+                    ui.ctx().memory_mut(|m| m.request_focus(editor_id));
                     ui.ctx().request_repaint();
                 }
             } else if block.dragging && down {
